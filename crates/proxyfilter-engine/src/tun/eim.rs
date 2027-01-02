@@ -1371,6 +1371,7 @@ async fn run_eim_transport(
         peer_proxy_hop(&peer).is_some_and(|hop| proxy_uses_dynamic_egress(&cfg, hop));
     let mut proxy_egress_gen = cfg.guard.egress_generation();
     let mut proxy_unreach_streak = 0u32;
+    let mut proxy_rebuild_not_before: Option<Instant> = None;
     let mut proxied_sent_packets = 0u64;
     let mut first_proxied_send: Option<Instant> = None;
     let mut warned_no_reply = false;
@@ -1554,6 +1555,7 @@ async fn run_eim_transport(
 
                 if let Some(sub) = subflows.get_mut(&orig_dst) {
                     sub.last_active = now;
+                    sub.is_quic |= looks_like_quic_packet(&pkt.payload);
                     sub.name.datagram(&sub.flow, &pkt.payload);
                 }
 
@@ -1934,6 +1936,10 @@ async fn run_eim_transport(
                             && proxy_dynamic_egress
                             && should_rebuild_direct_wan(&err, &mut proxy_unreach_streak) =>
                     {
+                        const PROXY_REBUILD_BACKOFF: Duration = Duration::from_millis(500);
+                        if proxy_rebuild_not_before.is_some_and(|t| Instant::now() < t) {
+                            continue;
+                        }
                         cfg.ctx.telemetry.mem_logs().push_sampled(
                             MemLogLevel::Warn,
                             MemLogCategory::Engine,
@@ -1943,7 +1949,7 @@ async fn run_eim_transport(
                                 crate::failure::io_reason(err.kind())
                             ),
                         );
-                        if !rebuild_proxied_eim(
+                        if rebuild_proxied_eim(
                             &cfg,
                             &mut peer,
                             &mut ctl,
@@ -1954,6 +1960,21 @@ async fn run_eim_transport(
                         )
                         .await
                         {
+                            proxy_rebuild_not_before = None;
+                        } else if crate::udp_socket::is_transient_udp_error(&err)
+                            || is_addr_not_avail(&err)
+                        {
+                            proxy_rebuild_not_before = Some(Instant::now() + PROXY_REBUILD_BACKOFF);
+                            cfg.ctx.telemetry.mem_logs().push_sampled(
+                                MemLogLevel::Warn,
+                                MemLogCategory::Engine,
+                                log_label,
+                                format!(
+                                    "TUN EIM proxied UDP rebuild failed after transient {:?}; backing off",
+                                    crate::failure::io_reason(err.kind())
+                                ),
+                            );
+                        } else {
                             fatal_reason = Some(crate::failure::io_reason(err.kind()));
                             break;
                         }
@@ -2029,7 +2050,11 @@ async fn run_eim_transport(
                                 }
                             } else if proxy_dynamic_egress
                                 && should_rebuild_direct_wan(&err, &mut proxy_unreach_streak)
-                                && !rebuild_proxied_eim(
+                            {
+                                const PROXY_REBUILD_BACKOFF: Duration = Duration::from_millis(500);
+                                if proxy_rebuild_not_before.is_some_and(|t| Instant::now() < t) {
+                                    tokio::time::sleep(PROXY_REBUILD_BACKOFF).await;
+                                } else if rebuild_proxied_eim(
                                     &cfg,
                                     &mut peer,
                                     &mut ctl,
@@ -2039,9 +2064,22 @@ async fn run_eim_transport(
                                     true,
                                 )
                                 .await
-                            {
-                                fatal_reason = Some(crate::failure::io_reason(err.kind()));
-                                break;
+                                {
+                                    proxy_rebuild_not_before = None;
+                                } else {
+                                    proxy_rebuild_not_before =
+                                        Some(Instant::now() + PROXY_REBUILD_BACKOFF);
+                                    cfg.ctx.telemetry.mem_logs().push_sampled(
+                                        MemLogLevel::Warn,
+                                        MemLogCategory::Engine,
+                                        log_label,
+                                        format!(
+                                            "TUN EIM proxied UDP rebuild failed after transient recv {:?}; backing off",
+                                            crate::failure::io_reason(err.kind())
+                                        ),
+                                    );
+                                    tokio::time::sleep(PROXY_REBUILD_BACKOFF).await;
+                                }
                             }
                         }
                         cfg.ctx.telemetry.mem_logs().push_sampled(
